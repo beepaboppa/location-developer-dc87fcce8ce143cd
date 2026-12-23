@@ -1,0 +1,76 @@
+name: Location Developer integrated build
+on: workflow_dispatch
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  compile:
+    runs-on: macos-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Rust and Swift IPA
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          mkdir -p output Payload/PairingTest.app
+          exec > >(tee output/build.txt) 2>&1
+          ROOT="$PWD"
+          (
+            cd "$ROOT"
+            set +x
+            while true; do
+              crate=$(grep -E 'Compiling [A-Za-z0-9_-]+ v' output/build.txt | tail -1 | sed -E 's/.*Compiling ([A-Za-z0-9_-]+) v.*/\1/' | cut -c1-40 || true)
+              count=$(grep -cE 'Compiling [A-Za-z0-9_-]+ v' output/build.txt || true)
+              size=$(du -sk upstream/target 2>/dev/null | awk '{print $1}' || true)
+              lib=$(du -sk upstream/target/aarch64-apple-ios/release/libidevice_ffi.a 2>/dev/null | awk '{print $1}' || true)
+              resources=$(ps -A -o %cpu=,rss= | awk '{c+=$1;r+=$2} END {printf "cpu=%.0f%% rssMiB=%.0f",c,r/1024}')
+              now=$(date +%s); touch_time=$(stat -f %m output/build.txt 2>/dev/null || echo "$now"); age=$((now-touch_time))
+              telemetry="crate=${crate:-setup} started=${count:-0} KiB=${size:-0} libKiB=${lib:-0} $resources idle=${age}s"
+              gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=pending -f context=build-telemetry -f description="${telemetry:0:140}" >/dev/null 2>&1 || true
+              sleep 10
+            done
+          ) &
+          TELEMETRY_PID=$!
+          trap 'kill "$TELEMETRY_PID" 2>/dev/null || true' EXIT
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          git clone --recursive https://github.com/jkcoxson/idevice.git upstream
+          cd upstream
+          git checkout 2dca9a5
+          git submodule update --init --recursive
+          git rev-parse HEAD
+          python3 ../patch-stages.py
+          rustup target add aarch64-apple-ios
+          export IPHONEOS_DEPLOYMENT_TARGET=17.0
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$SDK"
+          export CARGO_PROFILE_RELEASE_LTO=false
+          export CARGO_PROFILE_RELEASE_EMBED_BITCODE=false
+          export RUSTFLAGS="-C embed-bitcode=no"
+          rustc -Vv
+          rustup component add llvm-tools-preview
+          LLVM_NM=$(find "$(rustc --print sysroot)" -name llvm-nm -type f | head -1)
+          test -n "$LLVM_NM"
+          cargo rustc --release --target aarch64-apple-ios --manifest-path ffi/Cargo.toml -- --print native-static-libs
+          LIB=target/aarch64-apple-ios/release/libidevice_ffi.a
+          test -f "$LIB"
+          "$LLVM_NM" --defined-only --extern-only "$LIB" > ../output/symbols.txt
+          for sym in pairable_host_accept pairable_host_cancel_new pairable_host_cancel_signal pairable_host_cancel_free rp_pairing_file_write rp_pairing_file_read rp_pairing_file_free idevice_error_free idevice_init_logger pairable_host_prepare pairable_host_accept_fd pairable_host_free tunnel_create_rppairing tunnel_create_remotexpc tunnel_create_usb remote_server_connect_rsd location_simulation_new location_simulation_set location_simulation_clear lockdown_location_simulation_connect idevice_pairing_file_read; do
+            grep -E " _${sym}$" ../output/symbols.txt
+          done
+          cd ..
+          xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -isysroot "$SDK" -c Native.c -o Native.o
+          xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -target arm64-apple-ios17.0 -sdk "$SDK" -import-objc-header Bridge.h App.swift Native.o upstream/$LIB -framework CoreFoundation -liconv -framework Security -framework SystemConfiguration -framework Network -framework Foundation -framework UIKit -framework SwiftUI -lc++ -lresolv -o Payload/PairingTest.app/PairingTest
+          cp Info.plist Payload/PairingTest.app/
+          plutil -lint Payload/PairingTest.app/Info.plist
+          codesign --force --sign - Payload/PairingTest.app
+          file Payload/PairingTest.app/PairingTest
+          zip -qry output/LocationDeveloper.ipa Payload
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: location-developer
+          path: output/
